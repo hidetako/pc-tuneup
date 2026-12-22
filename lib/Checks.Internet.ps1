@@ -77,7 +77,8 @@ function Global:Invoke-BrowserCacheCleanup {
         $parts += ('起動中のためスキップ: ' + ($skipped -join ', ') + $(if ($CloseRunning) { ' (閉じられませんでした。手動で閉じてから再度修復してください)' } else { ' (閉じてから再度修復してください)' }))
     }
     if ($parts.Count -eq 0) { $parts += '削除対象のブラウザーはありません' }
-    New-FixResult -Success ($skipped.Count -eq 0) -Message ($parts -join ' / ') -FreedBytes $freed
+    # 閉じずに実行した場合、起動中のものを飛ばすのは予定どおりの動作なので失敗とは数えない
+    New-FixResult -Success ($skipped.Count -eq 0 -or -not $CloseRunning) -Message ($parts -join ' / ') -FreedBytes $freed
 }
 
 Register-Check @{
@@ -104,7 +105,8 @@ Register-Check @{
         if ($running.Count -and $count -gt 0) { $summary += ' — 起動中: ' + ($running -join ', ') + ' (修復時に閉じます)' }
         New-ScanResult -Status $status -Count $count -Bytes $total -Summary $summary -Items $items
     }
-    Fix = { param($ScanResult) Invoke-BrowserCacheCleanup -CloseRunning }
+    # 週次メンテナンスなどの無人実行では、使用中のブラウザーを勝手に閉じない
+    Fix = { param($ScanResult) Invoke-BrowserCacheCleanup -CloseRunning:(-not $Global:PCTuneUp.Unattended) }
 }
 
 New-JunkCheck -Id 'browser.inetcache' -Group 'browser' -Name 'Windows のインターネット一時ファイル' `

@@ -6,7 +6,7 @@
     引数なしで実行すると GUI が開きます (管理者権限が無ければ昇格を求めます)。
     CLI:
       -Scan [-Full]                 点検して結果を表示
-      -Scan -Fix -Auto [-Full]      点検し、低リスクの問題を自動修復
+      -Scan -Fix -Auto [-Full]      点検し、低リスクの問題を自動修復 (時間のかかる修復は除く)
       -Fix -Id junk.user-temp,...   指定した項目だけ修復
       -List                         項目一覧
       -Report [path]                点検結果を JSON に保存 (-Scan と併用)
@@ -46,7 +46,10 @@ Import-Checks
 $cliMode = $Scan -or $Fix -or $List -or $Report -or $InstallSchedule -or $UninstallSchedule -or $CreateShortcut -or $RemoveShortcut -or $Version -or $CheckUpdate -or $Update
 if ($cliMode) {
     $Global:PCTuneUp.Console = $true
+    $Global:PCTuneUp.Unattended = [bool]$Auto
 }
+# powershell.exe -File 経由 (PCTuneUp.cmd など) だと "a,b" が 1 個の文字列で届くので、ここで分ける
+if ($Id) { $Id = @($Id | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 
 function Get-HostExe {
     $p = (Get-Process -Id $PID).Path
@@ -213,7 +216,7 @@ if ($Fix) {
         $targets = @($Id)
     } elseif ($Auto) {
         $targets = @($Global:PCTuneUp.Checks.Values | Where-Object {
-            $_.Fix -and $_.Risk -eq 'low' -and $results.ContainsKey($_.Id) -and $results[$_.Id].Status -eq 'issue'
+            $results.ContainsKey($_.Id) -and (Test-AutoFixable -Check $_ -Result $results[$_.Id])
         } | ForEach-Object { $_.Id })
     } else {
         $targets = @($Global:PCTuneUp.Checks.Values | Where-Object {

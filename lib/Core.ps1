@@ -6,13 +6,15 @@
 # =====================================================================
 
 $Global:PCTuneUp = @{
-    Version        = '1.1.0'
+    Version        = '1.2.0'
     IsWindows      = ($env:OS -eq 'Windows_NT')
     LibRoot        = $PSScriptRoot
     Checks         = [ordered]@{}
     LogQueue       = $null       # GUI ワーカーからログを渡す ConcurrentQueue
     Console        = $false      # CLI 実行時は $true (Write-Host にも出す)
+    Unattended     = $false      # 無人実行 (-Auto) なら $true。利用者のアプリを閉じるような操作を控える
     JunkIssueBytes = 10MB        # これ以上の不要ファイルがあれば「問題」扱い
+    ScanFreshMinutes = 10        # 修復の時点で点検結果がこれより古ければ、点検し直してから修復する
 }
 
 # アプリのアイコン (ウィンドウ・タスクバー用)。見つからなければ $null のまま
@@ -210,6 +212,17 @@ function Select-ResultObject {
     return $r
 }
 
+function Test-AutoFixable {
+    <#
+      利用者が 1 件ずつ選ばなくても修復してよい項目か。
+      GUI で最初からチェックを付ける条件と、CLI の -Auto (週次メンテナンス) が直す条件は
+      どちらもこれを使う。別々に書くと、画面では「任意」と案内している長時間の修復が
+      週次メンテナンスでは勝手に走る、といった食い違いが起きる。
+    #>
+    param([Parameter(Mandatory)]$Check, $Result)
+    return [bool]($Result -and $Result.Status -eq 'issue' -and $Check.Fix -and $Check.Risk -eq 'low' -and -not $Check.LongFix)
+}
+
 function Invoke-CheckScan {
     param([Parameter(Mandatory)][string]$Id)
     $check = Get-Check $Id
@@ -239,7 +252,20 @@ function Invoke-CheckFix {
     if ($check.RequiresAdmin -and -not (Test-IsAdmin)) { return (New-FixResult -Success $false -Message '管理者権限が必要です') }
     Write-Log "修復: $($check.Name)"
     try {
-        if (-not $ScanResult) { $ScanResult = Invoke-CheckScan -Id $Id }
+        # 点検から時間が経つと、その間にソフトを入れ直すなどして状況が変わっていることがある。
+        # 古い一覧をもとに削除しないよう、点検し直してから修復する。
+        # 検査だけで何分もかかる項目 (Long / Manual) は対象外。
+        $stale = ($ScanResult -and $ScanResult.Time -and -not $check.Long -and -not $check.Manual -and ((Get-Date) - $ScanResult.Time).TotalMinutes -gt $Global:PCTuneUp.ScanFreshMinutes)
+        if (-not $ScanResult -or $stale) {
+            $ScanResult = Invoke-CheckScan -Id $Id
+            if ($stale -and $ScanResult.Status -notin 'issue', 'recommend', 'info') {
+                $done = ($ScanResult.Status -in 'ok', 'na')
+                $r = New-FixResult -Success $done -Message $(if ($done) { '点検し直したところ、既に解消されていました' } else { '点検し直せなかったため中止しました: ' + $ScanResult.Summary })
+                $r | Add-Member -NotePropertyName Id -NotePropertyValue $Id -Force
+                Write-Log "  → $($r.Message)" $(if ($done) { 'OK' } else { 'ERROR' })
+                return $r
+            }
+        }
         $out = @(& $check.Fix $ScanResult $check)
         $r = Select-ResultObject -Output $out -Property 'Success'
         if (-not $r) { $r = New-FixResult -Success $true -Message '完了' }
@@ -368,6 +394,21 @@ function Test-IsRootedPath {
     return ($Path -match '^[A-Za-z]:\\' -or $Path -match '^\\\\' -or $Path -match '^/')
 }
 
+function Test-PathGone {
+    <#
+      「無くなった」と断言できるパスだけ $true を返す。レジストリの登録を消すかどうかの判定に使う。
+      単に見えないだけの場所は、無くなったことにはしない:
+        - 接続していない外付けドライブ、BitLocker でロック中のドライブ
+        - ネットワーク ドライブ (管理者に昇格したプロセスからは、割り当てたドライブが見えない)
+        - \\server\share 形式の場所 (サーバーに繋がっていないだけかもしれない)
+    #>
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-IsRootedPath $Path)) { return $false }
+    if ($Path.StartsWith('\\')) { return $false }
+    if ($Path -match '^([A-Za-z]:)\\' -and -not (Test-Path -LiteralPath ($Matches[1] + '\') -ErrorAction SilentlyContinue)) { return $false }
+    return (-not (Test-Path -LiteralPath $Path -ErrorAction SilentlyContinue))
+}
+
 function Test-ProcessRunning {
     param([string[]]$Names)
     return (@(Get-Process -Name $Names -ErrorAction SilentlyContinue).Count -gt 0)
@@ -448,6 +489,34 @@ function Invoke-Exe {
 # ---------------------------------------------------------------------
 #  ファイル削除ヘルパー
 # ---------------------------------------------------------------------
+function Get-TreeItems {
+    <#
+      フォルダー配下のファイル (-Directories ならフォルダー) を列挙する。
+      リンク (ジャンクション / シンボリック リンク) になっているフォルダーの中には入らない。
+      一時フォルダーの中に別の場所へのリンクがあると、リンク先の大事なファイルまで
+      「不要ファイル」として管理者権限で消してしまうため。
+      指定したフォルダー自体がリンクの場合は、利用者が意図して移したものとみなして中を見る。
+    #>
+    param([Parameter(Mandatory)][string]$Root, [switch]$Directories, [switch]$NoRecurse)
+    $item = Get-Item -LiteralPath $Root -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    if ($item -isnot [System.IO.DirectoryInfo]) { if (-not $Directories) { $item }; return }
+    $stack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+    $stack.Push($item)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        # 権限の無いフォルダーは読み飛ばす
+        if (-not $Directories) { try { $dir.GetFiles() } catch { } }
+        if ($NoRecurse) { break }
+        try { $children = $dir.GetDirectories() } catch { continue }
+        foreach ($child in $children) {
+            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+            if ($Directories) { $child }
+            $stack.Push($child)
+        }
+    }
+}
+
 function Get-JunkFiles {
     <#
       指定パス配下のファイルを列挙する。
@@ -468,9 +537,7 @@ function Get-JunkFiles {
         if ([string]::IsNullOrWhiteSpace($p)) { continue }
         $p = [Environment]::ExpandEnvironmentVariables($p)
         if (-not (Test-Path -LiteralPath $p)) { continue }
-        $gci = @{ LiteralPath = $p; Force = $true; File = $true; ErrorAction = 'SilentlyContinue' }
-        if (-not $NoRecurse) { $gci.Recurse = $true }
-        foreach ($f in (Get-ChildItem @gci)) {
+        foreach ($f in (Get-TreeItems -Root $p -NoRecurse:$NoRecurse)) {
             if ($seen.ContainsKey($f.FullName)) { continue }
             if ($OlderThanDays -gt 0 -and ($f.LastWriteTime -ge $cutoff -or $f.CreationTime -ge $cutoff)) { continue }
             if (-not (Test-NameMatch $f.Name $Include)) { continue }
@@ -487,8 +554,7 @@ function Remove-EmptyDirectories {
     $Root = [Environment]::ExpandEnvironmentVariables($Root)
     if (-not (Test-Path -LiteralPath $Root)) { return 0 }
     $n = 0
-    $dirs = Get-ChildItem -LiteralPath $Root -Directory -Recurse -Force -ErrorAction SilentlyContinue |
-        Sort-Object { $_.FullName.Length } -Descending
+    $dirs = Get-TreeItems -Root $Root -Directories | Sort-Object { $_.FullName.Length } -Descending
     foreach ($d in $dirs) {
         try {
             $any = Get-ChildItem -LiteralPath $d.FullName -Force -ErrorAction Stop | Select-Object -First 1

@@ -2,6 +2,8 @@
 #  レジストリ・エラー (registry)
 #  方針: 「存在しないファイルを指している登録」だけを対象にし、
 #        削除前に必ず reg export でバックアップを取る。
+#        存在しないかどうかは必ず Test-PathGone で判定する。Test-Path で直接見ると、
+#        外付け・ロック中・ネットワークのドライブにあるだけのソフトまで消してしまう。
 # =====================================================================
 
 function Global:Get-RunKeyPaths {
@@ -26,7 +28,7 @@ Register-Check @{
         foreach ($key in (Get-RunKeyPaths)) {
             foreach ($v in (Get-RegValues -Path $key)) {
                 $exe = Get-ExecutablePath ([string]$v.Value)
-                if ($exe -and -not (Test-Path -LiteralPath $exe)) {
+                if (Test-PathGone $exe) {
                     $found += [pscustomobject]@{ Key = $key; Name = $v.Name; Value = [string]$v.Value; Exe = $exe }
                 }
             }
@@ -59,8 +61,8 @@ Register-Check @{
             if ($p.SystemComponent -or -not $p.Name -or -not $p.UninstallString) { continue }
             if ($p.WindowsInstaller -or $p.UninstallString -match 'msiexec') { continue }
             $exe = Get-ExecutablePath $p.UninstallString
-            if (-not $exe -or (Test-Path -LiteralPath $exe)) { continue }
-            if ($p.InstallLocation -and (Test-Path -LiteralPath $p.InstallLocation)) { continue }
+            if (-not (Test-PathGone $exe)) { continue }
+            if ($p.InstallLocation -and -not (Test-PathGone $p.InstallLocation.Trim('"'))) { continue }
             $found += $p
         }
         if ($found.Count -eq 0) { return (New-ScanResult -Status ok -Summary '問題ありません') }
@@ -97,7 +99,7 @@ Register-Check @{
                 $def = [string](Get-RegValue -Path $k.PSPath -Name '(default)')
                 if (-not $def) { continue }
                 $exe = Get-ExecutablePath $def
-                if ($exe -and -not (Test-Path -LiteralPath $exe)) {
+                if (Test-PathGone $exe) {
                     $found += [pscustomobject]@{ Key = $k.PSPath; Name = $k.PSChildName; Exe = $exe }
                 }
             }
@@ -128,7 +130,7 @@ Register-Check @{
         $found = @()
         foreach ($v in (Get-RegValues -Path $key)) {
             $path = [Environment]::ExpandEnvironmentVariables($v.Name)
-            if ((Test-IsRootedPath $path) -and -not (Test-Path -LiteralPath $path)) { $found += $v.Name }
+            if (Test-PathGone $path) { $found += $v.Name }
         }
         if ($found.Count -eq 0) { return (New-ScanResult -Status ok -Summary '問題ありません') }
         New-ScanResult -Status issue -Count $found.Count -Summary "$($found.Count) 件の無効な参照" -Items $found -Data @{ Key = $key; Names = $found }
@@ -149,7 +151,7 @@ Register-Check @{
     Name = '実行ファイルが無いサービス／ドライバー'
     Description = '削除済みソフトが残したサービス登録。起動時にエラーログを出す原因になります'
     RequiresAdmin = $true; Risk = 'medium'; FixLabel = '削除'
-    Notes = 'ImagePath の実体が無いものだけを対象にします。取り外し中の外付け機器のドライバーが該当することもあるため、一覧を確認してから実行してください。'
+    Notes = 'ImagePath の実体が無いものだけを対象にします。一覧を確認してから実行してください。'
     Scan = {
         $root = 'HKLM:\SYSTEM\CurrentControlSet\Services'
         $found = @()
@@ -158,7 +160,7 @@ Register-Check @{
             if (-not $img) { continue }
             if ($img -match 'svchost\.exe|dllhost\.exe|lsass\.exe') { continue }
             $exe = Get-ExecutablePath $img
-            if (-not $exe -or (Test-Path -LiteralPath $exe)) { continue }
+            if (-not (Test-PathGone $exe)) { continue }
             $type = [int](Get-RegValue -Path $k.PSPath -Name 'Type')
             $desc = [string](Get-RegValue -Path $k.PSPath -Name 'DisplayName')
             $found += [pscustomobject]@{ Name = $k.PSChildName; Key = $k.PSPath; Exe = $exe; Type = $type; Display = $desc }
@@ -250,7 +252,7 @@ Register-Check @{
         foreach ($h in (Get-ShellExtensionHandlers)) {
             if (-not $h.Server) { continue }              # CLSID 自体が無い場合は他の項目に任せる
             if (-not $h.Server.Path) { continue }         # パスを特定できないものは触らない
-            if (Test-Path -LiteralPath $h.Server.Path) { continue }
+            if (-not (Test-PathGone $h.Server.Path)) { continue }
             $found += $h
         }
         if ($found.Count -eq 0) { return (New-ScanResult -Status ok -Summary '問題ありません') }
@@ -289,7 +291,7 @@ Register-Check @{
             if (-not (Test-Path -LiteralPath $cmdKey)) { continue }
             $cmd = [string](Get-RegValue -Path $cmdKey -Name '(default)')
             $exe = Get-ExecutablePath $cmd
-            if ($exe -and -not (Test-Path -LiteralPath $exe)) {
+            if (Test-PathGone $exe) {
                 $found += ('{0} ({1})  →  {2}' -f $k.PSChildName, $progId, $exe)
             }
         }
@@ -309,10 +311,22 @@ function Global:Get-PathEntryStatus {
         $expanded = [Environment]::ExpandEnvironmentVariables($t)
         $exists = $false
         try { $exists = [bool](Test-Path -LiteralPath $expanded -PathType Container) } catch { }
-        $entries.Add([pscustomobject]@{ Raw = $t; Expanded = $expanded; Exists = $exists })
+        # Gone は「無くなったと断言できる」もの。接続していないドライブなどは Exists も Gone も $false になる
+        $entries.Add([pscustomobject]@{ Raw = $t; Expanded = $expanded; Exists = $exists; Gone = ((-not $exists) -and (Test-PathGone $expanded)) })
     }
     # 呼び出し側は必ず @() で受ける (1 件のときにスカラーへ落ちるのを防ぐため)
     return $entries.ToArray()
+}
+
+function Global:Get-CleanPathValue {
+    <#
+      いまの PATH から、点検で挙がった項目 (-Remove) を除いた文字列を返す。
+      点検のときに控えた PATH をそのまま書き戻さないこと。点検の後に入れたソフトが
+      追加したフォルダーを消してしまう。
+    #>
+    param([string]$RawPath, [string[]]$Remove)
+    $keep = @(Get-PathEntryStatus -RawPath $RawPath | Where-Object { -not ($_.Gone -and $Remove -contains $_.Raw) } | ForEach-Object { $_.Raw })
+    return ($keep -join ';')
 }
 
 function Global:Get-PathRegistryValue {
@@ -359,23 +373,23 @@ Register-Check @{
     Name = '存在しないフォルダーを指す PATH'
     Description = 'PATH に残った実在しないフォルダー。コマンドを実行するたびに無駄な検索が発生します'
     Risk = 'medium'; FixLabel = '除去'
-    FixConfirm = 'PATH から実在しないフォルダーを取り除きます (取り外し中の外付けドライブやネットワークドライブのパスも対象になります)'
-    Notes = '外付けドライブを接続すれば戻るパスも「存在しない」と判定されます。一覧を確認してから実行してください。'
+    FixConfirm = 'PATH から実在しないフォルダーを取り除きます (接続していないドライブやネットワーク上のフォルダーは対象にしません)'
+    Notes = '接続していないドライブやネットワーク上のフォルダーは、存在を確かめられないため対象にしません。'
     Scan = {
         $items = @(); $missing = 0; $data = @()
         foreach ($scope in 'Machine', 'User') {
             $v = Get-PathRegistryValue -Scope $scope
             if (-not $v) { continue }
             $entries = @(Get-PathEntryStatus -RawPath $v.Raw)
-            $bad = @($entries | Where-Object { -not $_.Exists })
+            $bad = @($entries | Where-Object { $_.Gone })
             $label = $(if ($scope -eq 'Machine') { 'システム' } else { 'ユーザー' })
             $items += '{0}: {1} 件中 {2} 件が存在しません' -f $label, $entries.Count, $bad.Count
             foreach ($b in $bad) { $items += ('  ' + $b.Raw) }
             $missing += $bad.Count
-            if ($bad.Count -gt 0) { $data += [pscustomobject]@{ Scope = $scope; Kind = $v.Kind; Keep = @($entries | Where-Object { $_.Exists } | ForEach-Object { $_.Raw }) } }
+            if ($bad.Count -gt 0) { $data += [pscustomobject]@{ Scope = $scope; Remove = @($bad | ForEach-Object { $_.Raw }) } }
         }
         if ($items.Count -eq 0) { return (New-ScanResult -Status na -Summary 'PATH を読み取れません') }
-        if ($missing -eq 0) { return (New-ScanResult -Status ok -Summary 'すべてのフォルダーが存在します' -Items $items) }
+        if ($missing -eq 0) { return (New-ScanResult -Status ok -Summary '無くなったフォルダーはありません' -Items $items) }
         New-ScanResult -Status issue -Count $missing -Summary "$missing 件の存在しないフォルダーが PATH にあります" -Items $items -Data @{ Targets = $data }
     }
     Fix = {
@@ -383,9 +397,12 @@ Register-Check @{
         $n = 0
         foreach ($t in $ScanResult.Data.Targets) {
             $v = Get-PathRegistryValue -Scope $t.Scope
+            if (-not $v) { continue }
+            $clean = Get-CleanPathValue -RawPath $v.Raw -Remove $t.Remove
+            if (-not $clean) { throw "$($t.Scope) の PATH が空になるため中止しました" }
             Backup-RegistryKey -PSPath $v.PSPath -Tag ('path-' + $t.Scope) | Out-Null
-            Set-PathRegistryValue -Scope $t.Scope -Value ($t.Keep -join ';') -Kind $t.Kind
-            Write-Log "  $($t.Scope) の PATH を更新しました ($($t.Keep.Count) 件を維持)"
+            Set-PathRegistryValue -Scope $t.Scope -Value $clean -Kind $v.Kind
+            Write-Log "  $($t.Scope) の PATH を更新しました"
             $n++
         }
         New-FixResult -Success $true -Message "$n 箇所の PATH を整理しました (新しく開くアプリから反映されます)" 
