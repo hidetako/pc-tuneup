@@ -144,6 +144,35 @@ Assert (-not (Test-Path -LiteralPath $deep) -and (Test-Path -LiteralPath $keep) 
 Assert (-not (Test-Path -LiteralPath (Join-Path $tmp 'sub'))) 'Remove-JunkFiles: 空になったフォルダーを削除'
 Assert (Test-Path -LiteralPath $tmp) 'Remove-JunkFiles: ルート自体は残す'
 
+# フォルダーの中に別の場所へのリンクがあっても、リンク先のファイルを数えたり消したりしない
+$precious = Join-Path $tmp 'precious'; $linkRoot = Join-Path $tmp 'linkroot'
+New-Item -ItemType Directory -Path (Join-Path $precious 'emptydir'), $linkRoot -Force | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $precious 'document.txt'), 'important')
+[System.IO.File]::WriteAllText((Join-Path $linkRoot 'junk.txt'), 'junk')
+$linkPath = Join-Path $linkRoot 'link'
+$linkType = $(if ($Global:PCTuneUp.IsWindows) { 'Junction' } else { 'SymbolicLink' })
+New-Item -ItemType $linkType -Path $linkPath -Target $precious | Out-Null
+Assert (Test-Path -LiteralPath (Join-Path $linkPath 'document.txt')) "リンク ($linkType) を用意できた"
+$linkFiles = Get-JunkFiles -Paths @($linkRoot)
+Assert ($linkFiles.Count -eq 1 -and $linkFiles[0].Name -eq 'junk.txt') "Get-JunkFiles: リンク先のファイルは数えない ($($linkFiles.Count) 件)"
+Remove-JunkFiles -Files $linkFiles -Roots @($linkRoot) | Out-Null
+Assert (Test-Path -LiteralPath (Join-Path $precious 'document.txt')) 'Remove-JunkFiles: リンク先のファイルは残る'
+Assert (Test-Path -LiteralPath (Join-Path $precious 'emptydir')) 'Remove-JunkFiles: リンク先の空フォルダーも残る'
+$viaLink = Get-JunkFiles -Paths @($linkPath)
+Assert ($viaLink.Count -eq 1) 'Get-JunkFiles: 指定したフォルダー自体がリンクなら中を見る'
+
+# ---- 4b. 「無くなった」の判定 -----------------------------------------
+Write-Host '[無くなったパスの判定]'
+$letters = @([char[]](68..90) | Where-Object { -not (Test-Path -LiteralPath "${_}:\" -ErrorAction SilentlyContinue) })
+$unused = $letters[$letters.Count - 1]
+Assert (Test-PathGone (Join-Path $tmp 'no-such-file.exe')) '見えているドライブに無いファイルは「無くなった」'
+Assert (-not (Test-PathGone $keep)) '存在するファイルは「無くなった」ではない'
+Assert (-not (Test-PathGone "${unused}:\App\app.exe")) "接続していないドライブ (${unused}:) のファイルは「無くなった」と断言しない"
+Assert (-not (Test-PathGone '\\no-such-server\share\app.exe')) 'ネットワーク上のファイルは「無くなった」と断言しない'
+Assert (-not (Test-PathGone 'app.exe') -and -not (Test-PathGone '') -and -not (Test-PathGone $null)) '場所を特定できないものは「無くなった」と断言しない'
+$regSrc = Get-Content -LiteralPath (Join-Path $root 'lib\Checks.Registry.ps1') -Raw -Encoding UTF8
+Assert ($regSrc -notmatch 'Test-Path -LiteralPath \$(exe|path|h\.Server\.Path)\b') 'レジストリの点検は実体の有無を Test-PathGone で判定している'
+
 # ---- 5. New-JunkCheck の closure ------------------------------------
 Write-Host '[New-JunkCheck / Invoke-CheckScan / Invoke-CheckFix]'
 $testDir = Join-Path $tmp 'closure'
@@ -179,6 +208,36 @@ $ar2 = Invoke-CheckAction -Id 'system.__act2'
 Assert ($ar2.Success -and $ar2.Message -match '開く') 'Action が結果を返さなくても成功扱いになる'
 Assert (-not (Invoke-CheckAction -Id 'system.__nofix').Success) 'Action の無い項目は失敗を返す'
 Assert ([bool](Get-Check 'browser.cache').FixConfirm) 'browser.cache は修復前に確認文を出す'
+
+Write-Host '[自動修復の対象 / 古い点検結果]'
+$issueResult = New-ScanResult -Status issue -Count 1
+Assert (Test-AutoFixable -Check (Get-Check 'junk.user-temp') -Result $issueResult) '低リスクの問題は自動修復の対象'
+Assert (-not (Test-AutoFixable -Check (Get-Check 'junk.user-temp') -Result (New-ScanResult -Status info))) '問題でなければ対象外'
+Assert (-not (Test-AutoFixable -Check (Get-Check 'junk.user-temp') -Result $null)) '未点検なら対象外'
+foreach ($lid in 'update.pending', 'defender.quickscan', 'system.component-health', 'system.sfc') {
+    Assert (-not (Test-AutoFixable -Check (Get-Check $lid) -Result $issueResult)) "$lid は時間がかかるので自動修復しない"
+}
+Assert (-not (Test-AutoFixable -Check (Get-Check 'registry.path') -Result $issueResult)) '中リスクは自動修復しない'
+Assert ((Get-Content -LiteralPath (Join-Path $root 'PCTuneUp.ps1') -Raw -Encoding UTF8) -match 'Test-AutoFixable') 'CLI の -Auto が共通の判定を使う'
+Assert ((Get-Content -LiteralPath (Join-Path $root 'gui\Gui.ps1') -Raw -Encoding UTF8) -match 'Test-AutoFixable') 'GUI の既定の選択が共通の判定を使う'
+Assert ((Get-Check 'browser.cache').Fix.ToString() -match 'Unattended') '無人実行ではブラウザーを閉じない'
+
+$Global:PCTuneUp.TestScans = 0; $Global:PCTuneUp.TestFixes = 0; $Global:PCTuneUp.TestStatus = 'issue'
+Register-Check @{ Id = 'system.__stale'; Group = 'system'; Name = 's'; Description = 's'
+    Scan = { $Global:PCTuneUp.TestScans++; New-ScanResult -Status $Global:PCTuneUp.TestStatus }
+    Fix = { param($ScanResult) $Global:PCTuneUp.TestFixes++; New-FixResult -Success $true -Message 'fixed' } }
+$recent = New-ScanResult -Status issue
+Invoke-CheckFix -Id 'system.__stale' -ScanResult $recent | Out-Null
+Assert ($Global:PCTuneUp.TestScans -eq 0 -and $Global:PCTuneUp.TestFixes -eq 1) '点検した直後なら、そのまま修復する'
+$recent.Time = (Get-Date).AddMinutes(-60)
+Invoke-CheckFix -Id 'system.__stale' -ScanResult $recent | Out-Null
+Assert ($Global:PCTuneUp.TestScans -eq 1 -and $Global:PCTuneUp.TestFixes -eq 2) '点検結果が古ければ、点検し直してから修復する'
+$Global:PCTuneUp.TestStatus = 'ok'
+$resolved = Invoke-CheckFix -Id 'system.__stale' -ScanResult $recent
+Assert ($resolved.Success -and $Global:PCTuneUp.TestFixes -eq 2) "既に解消していたら何も変更しない ($($resolved.Message))"
+$Global:PCTuneUp.TestStatus = 'error'
+$rescanFailed = Invoke-CheckFix -Id 'system.__stale' -ScanResult $recent
+Assert (-not $rescanFailed.Success -and $Global:PCTuneUp.TestFixes -eq 2) '点検し直せなければ修復しない'
 
 Write-Host '[時間のかかる修復]'
 foreach ($lid in 'system.component-health', 'system.sfc', 'system.disk-errors', 'junk.component-store', 'junk.windows-old', 'defender.quickscan', 'update.pending') {
@@ -309,6 +368,15 @@ $env:PCTUNEUP_TESTDIR = $pathTmp
 $expandSt = @(Get-PathEntryStatus -RawPath '%PCTUNEUP_TESTDIR%')
 Assert ($expandSt[0].Exists -and $expandSt[0].Raw -eq '%PCTUNEUP_TESTDIR%') '環境変数は展開して判定し、元の表記を保つ'
 Assert ((@(Get-PathEntryStatus -RawPath '') ).Count -eq 0) '空の PATH は 0 件'
+Assert ($st[1].Gone -and -not $st[0].Gone) '無くなったフォルダーだけ Gone になる'
+$away = @(Get-PathEntryStatus -RawPath "${unused}:\Tools")
+Assert (-not $away[0].Exists -and -not $away[0].Gone) '接続していないドライブのフォルダーは Gone にしない'
+# 点検の後に PATH へ追加された項目を消さない
+$laterDir = Join-Path $pathTmp 'installed-later'
+New-Item -ItemType Directory -Path $laterDir -Force | Out-Null
+$cleaned = Get-CleanPathValue -RawPath "$pathTmp;$missingDir;%PCTUNEUP_TESTDIR%;$laterDir;${unused}:\Tools" -Remove @($missingDir)
+Assert ($cleaned -eq "$pathTmp;%PCTUNEUP_TESTDIR%;$laterDir;${unused}:\Tools") "PATH からは挙がった項目だけを除く ($cleaned)"
+Assert ((Get-CleanPathValue -RawPath "$pathTmp;$laterDir" -Remove @($laterDir)) -eq "$pathTmp;$laterDir") '点検の後に復活したフォルダーは残す'
 Remove-Item -LiteralPath $pathTmp -Recurse -Force -ErrorAction SilentlyContinue
 try { Register-Check @{ Id = 'junk.__test'; Group = 'junk'; Name = 'd'; Description = 'd'; Scan = { } }; Assert $false 'ID 重複は例外' } catch { Assert $true 'ID 重複は例外' }
 try { Register-Check @{ Id = 'x.y'; Group = 'nope'; Name = 'd'; Description = 'd'; Scan = { } }; Assert $false '不明グループは例外' } catch { Assert $true '不明グループは例外' }
@@ -507,6 +575,64 @@ $emptyRelease = [pscustomobject]@{ Tag = 'v9.9.9'; Assets = @() }
 $threw = $false
 try { Save-Update -Release $emptyRelease | Out-Null } catch { $threw = $true }
 Assert $threw '該当ファイルが無いリリースは通信せず例外にする'
+
+# 電子署名と照合。通信と署名の読み取りだけを差し替えて、判定の流れをそのまま通す
+Assert (-not $chan.Signed) 'Signed の無い update-channel.json は署名なしの版として扱う'
+'{ "Repo": "owner/repo", "Version": "1.2.0", "Kind": "setup", "Signed": true }' | Set-Content -LiteralPath $chanPath -Encoding UTF8
+$signedChan = Get-UpdateChannel -Path $chanPath
+Assert ($signedChan.Signed -eq $true) 'Signed を読める'
+
+$script:SigState = 'Valid'; $script:SigRequired = $true; $script:SumLines = 'good'
+function Get-AuthenticodeSignature { param([string]$LiteralPath) [pscustomobject]@{ Status = $script:SigState; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Test Publisher' } } }
+function Test-SignatureRequired { $script:SigRequired }
+function Save-WebFile { param($Url, $Path, $TimeoutSec)
+    if ($Url -match 'SHA256SUMS') {
+        if ($script:SumLines -eq 'missing') { throw '404' }
+        $h = $(if ($script:SumLines -eq 'good') { (Get-FileHash -LiteralPath (Join-Path (Get-UpdateDir) 'PCTuneUp-9.9.9-setup.exe') -Algorithm SHA256).Hash } else { '0' * 64 })
+        "$h  PCTuneUp-9.9.9-setup.exe" | Set-Content -LiteralPath $Path -Encoding UTF8
+    } else { [System.IO.File]::WriteAllText($Path, 'setup') }
+    (Get-Item -LiteralPath $Path).Length
+}
+function Try-SaveUpdate { try { Save-Update -Release $fakeRelease } catch { 'NG: ' + $_.Exception.Message } }
+$fakeRelease = [pscustomobject]@{ Tag = 'v9.9.9'; Version = '9.9.9'; Url = 'u'; Assets = @(
+    [pscustomobject]@{ Name = 'PCTuneUp-9.9.9-setup.exe'; Url = 'https://example.invalid/setup'; Size = 5 }
+    [pscustomobject]@{ Name = 'SHA256SUMS.txt'; Url = 'https://example.invalid/SHA256SUMS'; Size = 1 }) }
+$setupFile = Join-Path (Get-UpdateDir) 'PCTuneUp-9.9.9-setup.exe'
+$oldSetup = Join-Path (Get-UpdateDir) 'PCTuneUp-1.0.0-setup.exe'
+[System.IO.File]::WriteAllText($oldSetup, 'old')
+
+Assert ((Try-SaveUpdate) -eq $setupFile) '署名とチェックサムが正しければ保存先を返す'
+Assert (-not (Test-Path -LiteralPath $oldSetup)) '以前のインストーラーは片付ける'
+$script:SigState = 'NotSigned'
+$got1 = Try-SaveUpdate
+Assert ($got1 -match '電子署名がありません' -and -not (Test-Path -LiteralPath $setupFile)) "署名付きの版は、署名の無い更新を拒否して消す ($got1)"
+$script:SigRequired = $false
+Assert ((Try-SaveUpdate) -eq $setupFile) '署名なしの版 (手元のビルドなど) なら、署名の無い更新も受け付ける'
+foreach ($bad in 'HashMismatch', 'NotTrusted', 'UnknownError') {
+    $script:SigState = $bad
+    $got2 = Try-SaveUpdate
+    Assert ($got2 -match '署名が無効' -and -not (Test-Path -LiteralPath $setupFile)) "無効な署名 ($bad) は、どの版でも拒否する"
+}
+$script:SigState = 'Valid'; $script:SumLines = 'missing'
+Assert ((Try-SaveUpdate) -match '照合できない' -and -not (Test-Path -LiteralPath $setupFile)) 'SHA256SUMS.txt を取得できなければ続行しない'
+$script:SumLines = 'wrong'
+Assert ((Try-SaveUpdate) -match '一致しません' -and -not (Test-Path -LiteralPath $setupFile)) 'チェックサムが違えば続行しない'
+$script:SumLines = 'good'; $script:SigRequired = $true
+$ready = Try-SaveUpdate
+$script:SigState = 'HashMismatch'
+$blocked = $false
+try { Start-UpdateInstall -SetupPath $ready | Out-Null } catch { $blocked = $true }
+Assert $blocked 'ダウンロード後に差し替えられたインストーラーは起動しない'
+Remove-Item -LiteralPath $setupFile -Force -ErrorAction SilentlyContinue
+
+# ファイルが添付される前のリリースを案内しない
+function Get-LatestRelease { param($Repo, $TimeoutSec) $script:LatestRelease }
+$script:LatestRelease = $fakeRelease
+$offer = Test-UpdateAvailable -Channel $signedChan
+Assert ($offer.Checked -and $offer.Available) '新しい版にインストーラーがあれば案内する'
+$script:LatestRelease = [pscustomobject]@{ Tag = 'v9.9.9'; Version = '9.9.9'; Url = 'u'; Assets = @() }
+$offer = Test-UpdateAvailable -Channel $signedChan
+Assert ($offer.Checked -and -not $offer.Available) 'インストーラーが未添付のリリースは案内しない'
 
 $updateNames = @('UpdateBar', 'UpdateText', 'UpdateButton', 'UpdateNotesButton', 'UpdateCloseButton', 'UpdateGlyph')
 foreach ($n in $updateNames) { Assert ($names -contains $n) "XAML に $n がある" }

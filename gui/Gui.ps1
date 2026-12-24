@@ -512,7 +512,7 @@ function Invoke-WorkerTick {
                 $G.Results[$item.Id] = $item.Result
                 $check = Get-Check $item.Id
                 if ($G.Mode -eq 'scan') {
-                    $G.Selected[$item.Id] = [bool]($item.Result.Status -eq 'issue' -and $check.Risk -eq 'low' -and $check.Fix -and -not $check.LongFix)
+                    $G.Selected[$item.Id] = (Test-AutoFixable -Check $check -Result $item.Result)
                 } elseif (-not (Test-Fixable -Check $check -Result $item.Result)) {
                     $G.Selected[$item.Id] = $false
                 }

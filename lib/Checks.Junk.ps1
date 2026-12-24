@@ -252,10 +252,16 @@ Register-Check @{
             if (Test-Path -LiteralPath $k) { Set-RegValue -Path $k -Name 'StateFlags0099' -Value 2 }
         }
         Write-Log '  cleanmgr.exe /sagerun:99 を実行中…'
-        $p = Start-Process -FilePath 'cleanmgr.exe' -ArgumentList '/sagerun:99' -PassThru -Wait
-        foreach ($h in $handlers) {
-            $k = Join-Path $root $h
-            if (Test-Path -LiteralPath $k) { Remove-ItemProperty -LiteralPath $k -Name 'StateFlags0099' -ErrorAction SilentlyContinue }
+        try {
+            $p = Start-Process -FilePath 'cleanmgr.exe' -ArgumentList '/sagerun:99' -PassThru -ErrorAction Stop
+            if (-not $p.WaitForExit(3600 * 1000)) {
+                return (New-FixResult -Success $false -Message 'ディスク クリーンアップが 1 時間を超えても終わりません。画面に残っていれば、そのまま終わるまで待ってから点検し直してください')
+            }
+        } finally {
+            foreach ($h in $handlers) {
+                $k = Join-Path $root $h
+                if (Test-Path -LiteralPath $k) { Remove-ItemProperty -LiteralPath $k -Name 'StateFlags0099' -ErrorAction SilentlyContinue }
+            }
         }
         $left = @($ScanResult.Items | Where-Object { Test-Path -LiteralPath $_ })
         if ($left.Count -gt 0) {

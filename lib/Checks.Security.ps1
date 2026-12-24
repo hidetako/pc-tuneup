@@ -26,7 +26,7 @@ Register-Check @{
             if ($third.Count) { return (New-ScanResult -Status info -Summary ('他社製ウイルス対策が有効: ' + ($third -join ', ')) ) }
             return (New-ScanResult -Status error -Summary 'Defender の状態を取得できません')
         }
-        $items = @("リアルタイム保護: $($s.RealTimeProtectionEnabled)", "ウイルス対策: $($s.AntivirusEnabled)", "改ざん防止: $($s.IsTamperProtected)", "クラウド保護 (MAPS): $($s.AMServiceEnabled)")
+        $items = @("リアルタイム保護: $($s.RealTimeProtectionEnabled)", "ウイルス対策: $($s.AntivirusEnabled)", "改ざん防止: $($s.IsTamperProtected)", "Defender サービス: $($s.AMServiceEnabled)")
         if ($third.Count) { $items += '他社製: ' + ($third -join ', ') }
         if ($s.RealTimeProtectionEnabled) { New-ScanResult -Status ok -Summary 'リアルタイム保護は有効です' -Items $items }
         elseif ($third.Count) { New-ScanResult -Status info -Summary ('他社製ウイルス対策 (' + ($third -join ', ') + ') が有効なため Defender は待機中') -Items $items }
@@ -211,7 +211,7 @@ Register-Check @{
         elseif ($pfr) { New-ScanResult -Status info -Summary '再起動時に置き換えられるファイルがあります (通常は問題ありません)' }
         else { New-ScanResult -Status ok -Summary '再起動待ちの更新はありません' }
     }
-    Action = { Start-Tool 'shutdown.exe' -Arguments '/r', '/t', '60', '/c', 'PC TuneUp: reboot for pending updates' }
+    Action = { Start-Tool 'shutdown.exe' -Arguments '/r', '/t', '60', '/c', '"PC TuneUp: reboot for pending updates"' }   # 空白を含む引数は自分で引用符を付ける (付けないと shutdown が受け付けない)
 }
 
 # ---- システム保護 -------------------------------------------------------

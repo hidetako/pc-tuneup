@@ -32,6 +32,8 @@ function Get-UpdateChannel {
         # portable インストール不要版。手動で入れ替えてもらう
         Kind    = $(if ($json.Kind) { [string]$json.Kind } else { 'portable' })
         Version = $(if ($json.Version) { [string]$json.Version } else { [string]$Global:PCTuneUp.Version })
+        # 電子署名を付けて配布された版か。$true なら、署名の無い更新は受け付けない
+        Signed  = ($json.Signed -eq $true)
         Path    = $Path
     }
 }
@@ -100,9 +102,17 @@ function Get-LatestRelease {
     }
 }
 
+function Get-UpdateAssetPattern {
+    # 配布形式ごとの、更新に使うファイルの名前
+    param([string]$Kind)
+    if ($Kind -eq 'setup') { return '-setup\.exe$' }
+    return '-portable\.zip$'
+}
+
 function Test-UpdateAvailable {
     <#
       現在のバージョンと最新リリースを比べる。
+      新しくても、更新に使うファイルがまだ添付されていないリリースは勧めない。
       ネットワークが繋がらない・リリースが無い場合でも例外は投げず、Error に理由を入れて返す。
     #>
     param($Channel, [int]$TimeoutSec = 15)
@@ -132,8 +142,11 @@ function Test-UpdateAvailable {
     $out.Checked = $true
     $out.Latest = $rel.Version
     $out.Release = $rel
-    $out.Available = ((Compare-AppVersion -A $out.Current -B $rel.Version) -lt 0)
+    $newer = ((Compare-AppVersion -A $out.Current -B $rel.Version) -lt 0)
+    $pattern = Get-UpdateAssetPattern -Kind $Channel.Kind
+    $out.Available = ($newer -and @($rel.Assets | Where-Object { $_.Name -match $pattern }).Count -gt 0)
     if ($out.Available) { Write-Log ('更新があります: {0} → {1}' -f $out.Current, $rel.Version) }
+    elseif ($newer) { Write-Log ('{0} が公開されていますが、更新用のファイルがまだありません' -f $rel.Version) }
     else { Write-Log ('最新版です ({0})' -f $out.Current) }
     $out
 }
@@ -202,37 +215,75 @@ function Test-FileChecksum {
     return ($actual.ToLowerInvariant() -eq $Expected.ToLowerInvariant())
 }
 
+function Confirm-UpdateSignature {
+    <#
+      インストーラーの電子署名を確かめ、問題があれば例外にする。発行元の表示名を返す。
+        有効な署名            → 通す
+        署名はあるが無効      → 常に拒否する (改ざん、信頼できない発行元など)
+        署名が無い            → 署名付きで配布された版 (-Required) なら拒否する
+
+      発行元の名前は照合しない。表記が変わる予定があり、名前で照合すると変わった時点で
+      手元のアプリが更新できなくなるため。記録に残し、Windows の確認画面で見てもらう。
+    #>
+    param([Parameter(Mandatory)][string]$Path, [bool]$Required)
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+    $state = [string]$sig.Status
+    if ($state -eq 'Valid') {
+        $signer = [string]$sig.SignerCertificate.Subject
+        try { $signer = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) } catch { }
+        Write-Log "電子署名: 有効 (発行元: $signer)" 'OK'
+        return $signer
+    }
+    if ($state -eq 'NotSigned') {
+        if ($Required) { throw 'ダウンロードしたインストーラーに電子署名がありません。更新を中断しました。' }
+        Write-Log 'このインストーラーには電子署名がありません' 'WARN'
+        return $null
+    }
+    throw "ダウンロードしたインストーラーの電子署名が無効です ($state)。更新を中断しました。"
+}
+
+function Test-SignatureRequired {
+    # いま動いている版が署名付きで配布されたものなら、更新にも署名を求める
+    $channel = Get-UpdateChannel
+    return [bool]($channel -and $channel.Signed)
+}
+
 function Save-Update {
     <#
       リリースから更新ファイルを落として、保存先のパスを返す。
-      サイズと (公開されていれば) SHA256 を照合し、合わなければ消して中断する。
+      サイズ・SHA256・電子署名を確かめ、どれかを確認できなければ消して中断する。
+      管理者権限で実行するファイルなので、「確認できなかったが続行する」は無い。
 
-      チェックサムはリリースと同じ経路で配っているため、GitHub のアカウントが
-      乗っ取られた場合までは守れない。転送中の破損と取り違えを防ぐためのもの。
+      SHA256 はリリースと同じ経路で配っているため、守れるのは転送中の破損と取り違えまで。
+      中身が発行元の作ったものであることは、電子署名で確かめる。
     #>
     param(
         [Parameter(Mandatory)]$Release,
-        [string]$Pattern = '-setup\.exe$'
+        [string]$Pattern = (Get-UpdateAssetPattern -Kind 'setup')
     )
     $asset = @($Release.Assets | Where-Object { $_.Name -match $Pattern })[0]
     if (-not $asset) { throw "リリース $($Release.Tag) に該当するファイルがありません ($Pattern)" }
-    $path = Join-Path (Get-UpdateDir) $asset.Name
-    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    $dir = Get-UpdateDir
+    $path = Join-Path $dir $asset.Name
+    # 以前の更新で落としたインストーラーも一緒に片付ける (放っておくと溜まり続ける)
+    Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $Pattern } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
     Write-Log ('ダウンロード: {0} ({1})' -f $asset.Name, (Format-Bytes $asset.Size))
-    $size = Save-WebFile -Url $asset.Url -Path $path
-    if ($asset.Size -gt 0 -and $size -ne $asset.Size) {
-        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-        throw ('ダウンロードしたファイルのサイズが違います (期待 {0} / 実際 {1})' -f $asset.Size, $size)
-    }
-    $expected = Get-ReleaseChecksum -Release $Release -FileName $asset.Name
-    if ($expected) {
+    try {
+        $size = Save-WebFile -Url $asset.Url -Path $path
+        if ($asset.Size -gt 0 -and $size -ne $asset.Size) {
+            throw ('ダウンロードしたファイルのサイズが違います (期待 {0} / 実際 {1})' -f $asset.Size, $size)
+        }
+        $expected = Get-ReleaseChecksum -Release $Release -FileName $asset.Name
+        if (-not $expected) { throw 'SHA256SUMS.txt で照合できないため、更新を中断しました。時間をおいて再度お試しください。' }
         if (-not (Test-FileChecksum -Path $path -Expected $expected)) {
-            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
             throw 'ダウンロードしたファイルのチェックサムが一致しません。更新を中断しました。'
         }
         Write-Log 'チェックサム照合: 一致' 'OK'
-    } else {
-        Write-Log 'このリリースには SHA256SUMS.txt が無いため、サイズだけ確認しました' 'WARN'
+        Confirm-UpdateSignature -Path $path -Required (Test-SignatureRequired) | Out-Null
+    } catch {
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        throw
     }
     $path
 }
@@ -246,6 +297,8 @@ function Start-UpdateInstall {
     #>
     param([Parameter(Mandatory)][string]$SetupPath, [switch]$Silent)
     if (-not (Test-Path -LiteralPath $SetupPath)) { throw "インストーラーがありません: $SetupPath" }
+    # 保存先は利用者の権限で書き換えられる場所なので、管理者権限で実行する直前にもう一度確かめる
+    Confirm-UpdateSignature -Path $SetupPath -Required (Test-SignatureRequired) | Out-Null
     $argList = @('/NORESTART', '/CLOSEAPPLICATIONS')
     if ($Silent) { $argList += '/SILENT' }
     Write-Log ('インストーラーを起動します: {0} {1}' -f $SetupPath, ($argList -join ' '))
